@@ -20,7 +20,7 @@ import os
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from utils.functions import load_model_class
-from models.hrm.hrm_act_v1 import HierarchicalReasoningModel_ACTV1Config
+from models_src.hrm.hrm_act_v1 import HierarchicalReasoningModel_ACTV1Config
 from smart_money_concepts import SmartMoneyConcepts
 
 

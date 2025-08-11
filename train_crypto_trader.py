@@ -178,7 +178,7 @@ def plot_training_results(losses: List[float], portfolio_values: List[float]):
     ax2.grid(True)
     
     plt.tight_layout()
-    plt.savefig('HRM/crypto_training_results.png', dpi=150, bbox_inches='tight')
+    plt.savefig('crypto_training_results.png', dpi=150, bbox_inches='tight')
     print("📈 Results saved to crypto_training_results.png")
 
 
@@ -250,7 +250,7 @@ def main():
         print(f"Could not create plots: {e}")
     
     # Save model
-    model_path = 'HRM/crypto_hrm_model.pth'
+    model_path = 'models/crypto_hrm_model.pth'
     torch.save({
         'model_state_dict': trader.model.state_dict(),
         'config': trader.config.model_dump(),
