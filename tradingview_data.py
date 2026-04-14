@@ -6,20 +6,65 @@ This module fetches real market data from TradingView and other sources
 to provide high-quality datasets for training the HRM model.
 """
 
-import requests
 import pandas as pd
 import numpy as np
 from typing import Dict, List, Optional, Tuple
 import time
 import json
 from datetime import datetime, timedelta
-import yfinance as yf
+
+try:  # Optional: keep import-time side effects minimal so tests / tooling
+    import requests  # that only need validate_ohlcv don't require network libs.
+except ImportError:  # pragma: no cover
+    requests = None  # type: ignore
+
+try:
+    import yfinance as yf
+except ImportError:  # pragma: no cover
+    yf = None  # type: ignore
+
+
+def validate_ohlcv(df: pd.DataFrame, symbol: str = "") -> pd.DataFrame:
+    """Sanity-check an OHLCV frame before handing it to the model.
+
+    Drops rows with NaNs, non-positive prices, or invariant-breaking bars
+    (e.g. high < low). Returns the cleaned frame. Raises ``ValueError``
+    if the frame is empty after cleaning so callers fail loudly instead
+    of training on garbage.
+    """
+    if df is None or df.empty:
+        raise ValueError(f"empty market data for {symbol!r}")
+
+    required = {"open", "high", "low", "close", "volume"}
+    missing = required - set(df.columns.str.lower())
+    if missing:
+        raise ValueError(f"{symbol!r} missing OHLCV columns: {missing}")
+
+    clean = df.dropna(subset=["open", "high", "low", "close", "volume"]).copy()
+    # Positive prices
+    clean = clean[(clean[["open", "high", "low", "close"]] > 0).all(axis=1)]
+    # OHLC invariants
+    clean = clean[(clean["high"] >= clean["low"])]
+    clean = clean[(clean["high"] >= clean["close"]) & (clean["high"] >= clean["open"])]
+    clean = clean[(clean["low"] <= clean["close"]) & (clean["low"] <= clean["open"])]
+    # Non-negative volume
+    clean = clean[clean["volume"] >= 0]
+
+    dropped = len(df) - len(clean)
+    if dropped:
+        print(f"⚠️  Dropped {dropped} malformed rows from {symbol!r} ({len(clean)} remain)")
+
+    if clean.empty:
+        raise ValueError(f"no valid rows remain for {symbol!r} after validation")
+    return clean
 
 
 class TradingViewDataFetcher:
     """Fetch market data from various sources including TradingView-compatible APIs"""
     
     def __init__(self):
+        if requests is None:
+            raise ImportError("requests is required for TradingViewDataFetcher")
         self.session = requests.Session()
         self.session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -40,9 +85,13 @@ class TradingViewDataFetcher:
             interval: Data interval ('1m', '2m', '5m', '15m', '30m', '60m', '90m', '1h', '1d', '5d', '1wk', '1mo', '3mo')
         """
         
+        if yf is None:
+            print("❌ yfinance is not installed; cannot fetch Yahoo Finance data")
+            return pd.DataFrame()
+
         try:
             print(f"Fetching {symbol} data from Yahoo Finance...")
-            
+
             ticker = yf.Ticker(symbol)
             df = ticker.history(period=period, interval=interval)
             
@@ -67,12 +116,18 @@ class TradingViewDataFetcher:
             df.reset_index(inplace=True)
             df.rename(columns={'Datetime': 'timestamp', 'Date': 'timestamp'}, inplace=True)
             
+            try:
+                df = validate_ohlcv(df, symbol=symbol)
+            except ValueError as ve:
+                print(f"❌ {ve}")
+                return pd.DataFrame()
+
             print(f"✓ Fetched {len(df)} records for {symbol}")
             print(f"  Date range: {df['timestamp'].min()} to {df['timestamp'].max()}")
             print(f"  Price range: ${df['close'].min():.2f} - ${df['close'].max():.2f}")
-            
+
             return df
-            
+
         except Exception as e:
             print(f"❌ Error fetching Yahoo Finance data for {symbol}: {e}")
             return pd.DataFrame()
@@ -126,11 +181,20 @@ class TradingViewDataFetcher:
             # Convert timestamp
             df['timestamp'] = pd.to_datetime(df['timestamp'], unit='ms')
             
-            # Create OHLC from close prices (simplified approach)
-            # For more accurate OHLC, you'd need tick data
+            # CoinGecko's public endpoint only returns close prices + volume,
+            # so we construct an OHLC proxy without injecting random noise
+            # (which the previous implementation did, corrupting downstream
+            # indicators). open = previous close; high/low bracket the bar
+            # using a deterministic micro-buffer based on recent volatility.
             df['open'] = df['close'].shift(1).fillna(df['close'])
-            df['high'] = df[['open', 'close']].max(axis=1) * np.random.uniform(1.0, 1.02, len(df))
-            df['low'] = df[['open', 'close']].min(axis=1) * np.random.uniform(0.98, 1.0, len(df))
+            recent_vol = df['close'].pct_change().rolling(24).std().fillna(0.005)
+            # Pad high/low by 0.25 * stdev so indicators that rely on ranges
+            # don't divide by zero, but stay deterministic and reproducible.
+            buf = (recent_vol * 0.25).clip(lower=1e-4)
+            df['high'] = df[['open', 'close']].max(axis=1) * (1 + buf)
+            df['low'] = df[['open', 'close']].min(axis=1) * (1 - buf)
+            print("⚠️  CoinGecko OHLC is synthetic (close-derived); "
+                  "use fetch_yahoo_finance_data for real OHLC bars.")
             
             # Reorder columns
             df = df[['timestamp', 'open', 'high', 'low', 'close', 'volume']]

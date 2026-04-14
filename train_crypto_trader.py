@@ -76,85 +76,75 @@ def train_crypto_hrm(
 
 def evaluate_trading_performance(
     trader: CryptoHRMTrader,
-    test_data: List[Dict],
-    initial_balance: float = 10000.0
+    test_sequences: List[Dict],
+    initial_balance: float = 10000.0,
 ):
-    """Evaluate trading performance on test data"""
-    
-    print(f"\n📊 Evaluating trading performance...")
-    
-    balance = initial_balance
-    position = 0.0  # Current position size
-    trades = []
-    portfolio_values = []
-    
+    """Evaluate trading performance using the realistic RiskManager.
+
+    This is a thin wrapper over :class:`risk_management.RiskManager`. The
+    previous version ignored commission, slippage, stop-loss, take-profit,
+    and drawdown limits, which produced wildly optimistic numbers.
+    """
+    from risk_management import RiskConfig, RiskManager, max_drawdown, sharpe_ratio
+
+    print(f"\n📊 Evaluating trading performance (with realistic costs)...")
+
+    rm = RiskManager(initial_balance, RiskConfig())
+    symbol = "SIM"
+    portfolio_values: List[float] = []
+
     trader.model.eval()
-    
-    for i, sample in enumerate(test_data):
-        # Get model prediction
+
+    for sample in test_sequences:
         action_token = trader.predict_action(sample['inputs'])
         action = trader.decode_action(action_token)
-        
-        # Get market data
-        current_price = sample['metadata']['price']
-        future_return = sample['metadata']['future_return']
-        
-        # Execute trading logic
-        trade_size = balance * 0.1  # Risk 10% per trade
-        
-        if action in ['buy_strong', 'buy_weak'] and position <= 0:
-            # Buy signal
-            shares_to_buy = trade_size / current_price
-            position += shares_to_buy
-            balance -= trade_size
-            trades.append({
-                'timestamp': sample['metadata']['timestamp'],
-                'action': 'BUY',
-                'price': current_price,
-                'size': shares_to_buy,
-                'balance': balance
-            })
-        
-        elif action in ['sell_strong', 'sell_weak'] and position > 0:
-            # Sell signal
-            sell_value = position * current_price
-            balance += sell_value
-            trades.append({
-                'timestamp': sample['metadata']['timestamp'],
-                'action': 'SELL',
-                'price': current_price,
-                'size': position,
-                'balance': balance
-            })
-            position = 0
-        
-        # Calculate portfolio value
-        portfolio_value = balance + (position * current_price)
-        portfolio_values.append(portfolio_value)
-    
-    # Final portfolio value
+        price = float(sample['metadata']['price'])
+
+        # Evaluate stops first against the current close.
+        rm.check_exits({symbol: price})
+        if rm.halted:
+            print("🚨 RiskManager halted — drawdown limit hit")
+            break
+
+        if action in ('buy_strong', 'buy_weak') and symbol not in rm.positions:
+            rm.open_position(symbol, 'long', price)
+        elif action in ('sell_strong', 'sell_weak') and symbol in rm.positions:
+            rm.close_position(symbol, price, reason='signal')
+
+        portfolio_values.append(rm.equity({symbol: price}))
+
+    # Close any final open position so metrics are honest.
+    if symbol in rm.positions and test_sequences:
+        final_price = float(test_sequences[-1]['metadata']['price'])
+        rm.close_position(symbol, final_price, reason='eod')
+        if portfolio_values:
+            portfolio_values[-1] = rm.equity()
+
     final_value = portfolio_values[-1] if portfolio_values else initial_balance
     total_return = (final_value - initial_balance) / initial_balance * 100
-    
-    print(f"Initial Balance: ${initial_balance:,.2f}")
-    print(f"Final Portfolio Value: ${final_value:,.2f}")
-    print(f"Total Return: {total_return:.2f}%")
-    print(f"Number of Trades: {len(trades)}")
-    
-    # Calculate some basic metrics
-    if len(portfolio_values) > 1:
-        returns = np.diff(portfolio_values) / portfolio_values[:-1]
-        sharpe_ratio = np.mean(returns) / np.std(returns) * np.sqrt(252) if np.std(returns) > 0 else 0
-        max_drawdown = np.max(np.maximum.accumulate(portfolio_values) - portfolio_values) / np.max(portfolio_values) * 100
-        
-        print(f"Sharpe Ratio: {sharpe_ratio:.2f}")
-        print(f"Max Drawdown: {max_drawdown:.2f}%")
-    
+
+    returns: List[float] = []
+    for a, b in zip(portfolio_values[:-1], portfolio_values[1:]):
+        if a > 0:
+            returns.append((b - a) / a)
+
+    sr = sharpe_ratio(returns, periods_per_year=365 * 24)
+    mdd = max_drawdown(portfolio_values) * 100
+
+    print(f"Initial Balance:        ${initial_balance:,.2f}")
+    print(f"Final Portfolio Value:  ${final_value:,.2f}")
+    print(f"Total Return:           {total_return:.2f}%")
+    print(f"Trades:                 {len(rm.closed_trades)}")
+    print(f"Sharpe (annualized):    {sr:.2f}")
+    print(f"Max Drawdown:           {mdd:.2f}%")
+
     return {
         'final_value': final_value,
         'total_return': total_return,
-        'trades': trades,
-        'portfolio_values': portfolio_values
+        'trades': rm.closed_trades,
+        'portfolio_values': portfolio_values,
+        'sharpe_ratio': sr,
+        'max_drawdown_pct': mdd,
     }
 
 

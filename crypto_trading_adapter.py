@@ -153,12 +153,13 @@ class CryptoDataProcessor:
         df = df.copy()
         
         # Traditional Technical Indicators
-        # RSI calculation
+        # RSI calculation (epsilon avoids division-by-zero when no losses in window)
         delta = df['close'].diff()
         gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
         loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-        rs = gain / loss
+        rs = gain / loss.replace(0, np.nan)
         df['rsi'] = 100 - (100 / (1 + rs))
+        df['rsi'] = df['rsi'].fillna(50.0)  # neutral when undefined
         
         # MACD calculation
         exp1 = df['close'].ewm(span=12).mean()
@@ -172,10 +173,11 @@ class CryptoDataProcessor:
         df['bb_upper'] = df['bb_middle'] + (bb_std * 2)
         df['bb_lower'] = df['bb_middle'] - (bb_std * 2)
         
-        # Volume z-score
+        # Volume z-score (guard against flat-volume windows)
         df['volume_mean'] = df['volume'].rolling(window=20).mean()
         df['volume_std'] = df['volume'].rolling(window=20).std()
-        df['volume_zscore'] = (df['volume'] - df['volume_mean']) / df['volume_std']
+        df['volume_zscore'] = (df['volume'] - df['volume_mean']) / df['volume_std'].replace(0, np.nan)
+        df['volume_zscore'] = df['volume_zscore'].fillna(0.0)
         
         # Price change percentage
         df['price_change_pct'] = df['close'].pct_change() * 100
@@ -395,37 +397,48 @@ class CryptoHRMTrader:
         else:
             loss = torch.tensor(0.0, requires_grad=True)
         
-        # Backward pass
+        # Backward pass with gradient clipping to stabilise training on
+        # volatile sequences (crypto price shocks produce huge gradients).
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=1.0)
         optimizer.step()
-        
+
         return loss.item()
     
     def predict_action(self, market_sequence: torch.Tensor) -> int:
-        """Predict trading action for a market sequence"""
+        """Predict trading action for a market sequence."""
+        token, _ = self.predict_action_with_confidence(market_sequence)
+        return token
+
+    def predict_action_with_confidence(
+        self, market_sequence: torch.Tensor
+    ) -> Tuple[int, float]:
+        """Return (action_token, confidence) where confidence is the softmax
+        probability mass on the argmax action. This replaces the hard-coded
+        0.75 placeholder previously used by the FastAPI /predict endpoint.
+        """
         self.model.eval()
-        
+
         with torch.no_grad():
-            # Prepare batch (single sequence)
             batch = {
                 'inputs': market_sequence.unsqueeze(0),
                 'targets': torch.zeros_like(market_sequence).unsqueeze(0),
-                'puzzle_identifiers': torch.tensor([0])
+                'puzzle_identifiers': torch.tensor([0]),
             }
-            
-            # Initialize carry
             carry = self.model.initial_carry(batch)
-            
-            # Forward pass
             new_carry, outputs = self.model(carry, batch)
-            
+
             if isinstance(outputs, dict) and 'logits' in outputs:
-                # Get the most likely action from the last position
                 logits = outputs['logits'][0, -1]  # [vocab_size]
-                action_token = torch.argmax(logits).item()
-                return action_token
-            
-        return self.vocab.ACTION_TOKENS['hold']  # Default to hold
+                # Restrict argmax to valid action tokens so the model cannot
+                # "predict" a price/volume token as an action.
+                action_token_ids = list(self.vocab.ACTION_TOKENS.values())
+                action_logits = logits[action_token_ids]
+                probs = torch.softmax(action_logits, dim=-1)
+                idx = int(torch.argmax(probs).item())
+                return action_token_ids[idx], float(probs[idx].item())
+
+        return self.vocab.ACTION_TOKENS['hold'], 0.0
     
     def decode_action(self, action_token: int) -> str:
         """Decode action token to human-readable action"""

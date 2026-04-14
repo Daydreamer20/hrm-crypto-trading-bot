@@ -17,12 +17,19 @@ from fastapi.responses import JSONResponse, HTMLResponse
 from pydantic import BaseModel
 import torch
 
+try:  # Optional; keeps deployment working if python-dotenv isn't installed.
+    from dotenv import load_dotenv
+    load_dotenv()
+except Exception:  # pragma: no cover - best-effort
+    pass
+
 # Add current directory to path for imports
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
 from crypto_trading_adapter import CryptoHRMTrader, create_sample_crypto_data
 from tradingview_data import TradingViewDataFetcher
 from smart_money_concepts import SmartMoneyConcepts
+from risk_management import RiskConfig, RiskManager
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
@@ -37,9 +44,23 @@ app = FastAPI(
 
 # Global variables
 trader: Optional[CryptoHRMTrader] = None
+risk_manager: Optional[RiskManager] = None
 trading_active = False
 last_prediction = None
-trading_history = []
+trading_history: List[Dict] = []
+
+# Single shared lock for any mutation of trader/risk_manager state. This
+# prevents the background trading loop from racing manual /predict calls.
+trader_lock = asyncio.Lock()
+
+# All paths and risk knobs come from environment so deployments can be
+# reconfigured without touching code.
+MODEL_PATH = os.environ.get("MODEL_PATH", "models/crypto_hrm_model.pth")
+DEFAULT_SYMBOL = os.environ.get("TRADING_SYMBOL", "BTC-USD")
+DEFAULT_INTERVAL = os.environ.get("TRADING_INTERVAL", "1h")
+LOOP_INTERVAL_SECONDS = int(os.environ.get("LOOP_INTERVAL_SECONDS", "900"))
+INITIAL_EQUITY = float(os.environ.get("INITIAL_EQUITY", "10000"))
+MIN_CONFIDENCE = float(os.environ.get("MIN_CONFIDENCE", "0.55"))
 
 # Pydantic models
 class TradingConfig(BaseModel):
@@ -63,28 +84,39 @@ class TradingStatus(BaseModel):
 # Initialize the trading bot
 async def initialize_bot():
     """Initialize the HRM trading bot"""
-    global trader
-    
+    global trader, risk_manager
+
     try:
         logger.info("🚀 Initializing HRM Crypto Trading Bot...")
-        
+
         # Load model if exists
-        model_path = "models/crypto_hrm_model.pth"
+        model_path = MODEL_PATH
         if os.path.exists(model_path):
             logger.info(f"📦 Loading existing model: {model_path}")
-            
-            # Load model checkpoint
-            checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
+
+            # Attempt safe (weights-only) load first. Only fall back to the
+            # unsafe unpickler if the checkpoint stores non-tensor metadata
+            # that the safe loader rejects, and log loudly when we do.
+            try:
+                checkpoint = torch.load(model_path, map_location='cpu', weights_only=True)
+            except Exception as safe_err:
+                logger.warning(
+                    "weights_only=True load failed (%s); falling back to "
+                    "weights_only=False. Only do this for checkpoints you trust.",
+                    safe_err,
+                )
+                checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
+
             config = checkpoint.get('config', {})
-            
+
             # Initialize trader with loaded config
             trader = CryptoHRMTrader(config)
             trader.model.load_state_dict(checkpoint['model_state_dict'])
             trader.model.eval()
-            
+
             logger.info(f"✅ Model loaded successfully!")
             logger.info(f"   Parameters: {sum(p.numel() for p in trader.model.parameters()):,}")
-            
+
         else:
             logger.info("🔧 No existing model found, creating new trader...")
             
@@ -110,9 +142,29 @@ async def initialize_bot():
             
             trader = CryptoHRMTrader(config)
             logger.info("✅ New trader initialized")
-        
+
+        # The risk manager is always created fresh on startup so we never
+        # inherit an invalid position snapshot from a previous run.
+        risk_manager = RiskManager(
+            initial_equity=INITIAL_EQUITY,
+            config=RiskConfig(
+                risk_per_trade=float(os.environ.get("RISK_PER_TRADE", "0.02")),
+                max_positions=int(os.environ.get("MAX_POSITIONS", "3")),
+                max_drawdown=float(os.environ.get("MAX_DRAWDOWN", "0.25")),
+                stop_loss_pct=float(os.environ.get("STOP_LOSS_PCT", "0.02")),
+                take_profit_pct=float(os.environ.get("TAKE_PROFIT_PCT", "0.04")),
+                commission=float(os.environ.get("COMMISSION", "0.001")),
+                slippage=float(os.environ.get("SLIPPAGE", "0.0005")),
+            ),
+        )
+        logger.info(
+            "🛡️  Risk manager ready: equity=$%.2f, risk/trade=%.2f%%, max_dd=%.2f%%",
+            INITIAL_EQUITY,
+            risk_manager.config.risk_per_trade * 100,
+            risk_manager.config.max_drawdown * 100,
+        )
         return True
-        
+
     except Exception as e:
         logger.error(f"❌ Failed to initialize bot: {e}")
         return False
@@ -183,8 +235,8 @@ async def root():
 @app.get("/status")
 async def get_status():
     """Get bot status"""
-    global trader, trading_active, last_prediction
-    
+    global trader, trading_active, last_prediction, risk_manager
+
     return {
         "bot_initialized": trader is not None,
         "trading_active": trading_active,
@@ -193,65 +245,65 @@ async def get_status():
         "timestamp": datetime.now().isoformat(),
         "model_info": {
             "parameters": sum(p.numel() for p in trader.model.parameters()) if trader else 0,
-            "vocab_size": trader.vocab.vocab_size if trader else 0
-        } if trader else None
+            "vocab_size": trader.vocab.vocab_size if trader else 0,
+        } if trader else None,
+        "risk": risk_manager.summary() if risk_manager else None,
     }
 
 @app.post("/predict")
 async def get_prediction(request: PredictionRequest):
     """Get trading prediction for a symbol"""
     global trader, last_prediction
-    
+
     if not trader:
         raise HTTPException(status_code=400, detail="Bot not initialized")
-    
+
     try:
         logger.info(f"🔮 Getting prediction for {request.symbol}")
-        
+
         # Fetch recent market data
         fetcher = TradingViewDataFetcher()
         data = fetcher.fetch_yahoo_finance_data(
             symbol=request.symbol,
             period='5d',
-            interval=request.timeframe
+            interval=request.timeframe,
         )
-        
+
         if data.empty:
             raise HTTPException(status_code=400, detail="Could not fetch market data")
-        
-        # Prepare data for prediction
-        sequences = trader.prepare_training_data(data)
-        if not sequences:
-            raise HTTPException(status_code=400, detail="Could not prepare data for prediction")
-        
-        # Get latest sequence for prediction
-        latest_sequence = sequences[-1]
-        
-        # Make prediction
-        trader.model.eval()
-        with torch.no_grad():
-            action_token = trader.predict_action(latest_sequence['inputs'])
+
+        async with trader_lock:
+            sequences = trader.prepare_training_data(data)
+            if not sequences:
+                raise HTTPException(status_code=400, detail="Could not prepare data for prediction")
+
+            latest_sequence = sequences[-1]
+            action_token, confidence = trader.predict_action_with_confidence(
+                latest_sequence['inputs']
+            )
             action = trader.decode_action(action_token)
-        
-        # Get current price
-        current_price = data['close'].iloc[-1]
-        
+
+        current_price = float(data['close'].iloc[-1])
+
         prediction = {
             "symbol": request.symbol,
             "action": action,
-            "confidence": 0.75,  # Placeholder - could calculate from logits
-            "current_price": float(current_price),
+            "confidence": confidence,
+            "current_price": current_price,
             "timestamp": datetime.now().isoformat(),
-            "reasoning": f"HRM model analyzed {len(latest_sequence['inputs'])} timesteps of market data"
+            "reasoning": f"HRM model analyzed {len(latest_sequence['inputs'])} timesteps of market data",
         }
-        
+
         last_prediction = prediction
-        logger.info(f"✅ Prediction: {action} for {request.symbol} at ${current_price:.2f}")
-        
+        logger.info(
+            f"✅ Prediction: {action} ({confidence:.2f}) for {request.symbol} at ${current_price:.2f}"
+        )
         return prediction
-        
+
+    except HTTPException:
+        raise
     except Exception as e:
-        logger.error(f"❌ Prediction failed: {e}")
+        logger.exception("Prediction failed")
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/start-trading")
@@ -304,45 +356,103 @@ async def train_model(background_tasks: BackgroundTasks):
 
 # Background tasks
 async def trading_loop():
-    """Main trading loop"""
+    """Main trading loop.
+
+    Unlike the previous version, this loop:
+      * routes every entry/exit through the RiskManager for sizing, stops,
+        commission, and drawdown checks;
+      * refuses to trade on low-confidence model output;
+      * evaluates stop-loss / take-profit on each iteration against the
+        latest close before considering new signals;
+      * halts automatically when max drawdown is breached.
+    """
     global trading_active, trading_history
-    
-    logger.info("🔄 Trading loop started")
-    
+
+    logger.info("🔄 Trading loop started (symbol=%s, interval=%ss)",
+                DEFAULT_SYMBOL, LOOP_INTERVAL_SECONDS)
+
     while trading_active:
         try:
-            # Get prediction for BTC
-            prediction_data = await get_prediction(PredictionRequest(symbol="BTC-USD"))
-            
-            # Simulate trade execution (replace with real trading logic)
-            if prediction_data["action"] in ["buy_strong", "buy_weak"]:
-                trade = {
-                    "timestamp": datetime.now().isoformat(),
-                    "action": "BUY",
-                    "symbol": "BTC-USD",
-                    "price": prediction_data["current_price"],
-                    "confidence": prediction_data["confidence"]
-                }
-                trading_history.append(trade)
-                logger.info(f"📈 Executed BUY at ${prediction_data['current_price']:.2f}")
-            
-            elif prediction_data["action"] in ["sell_strong", "sell_weak"]:
-                trade = {
-                    "timestamp": datetime.now().isoformat(),
-                    "action": "SELL",
-                    "symbol": "BTC-USD",
-                    "price": prediction_data["current_price"],
-                    "confidence": prediction_data["confidence"]
-                }
-                trading_history.append(trade)
-                logger.info(f"📉 Executed SELL at ${prediction_data['current_price']:.2f}")
-            
-            # Wait before next iteration (15 minutes)
-            await asyncio.sleep(900)
-            
-        except Exception as e:
-            logger.error(f"❌ Trading loop error: {e}")
-            await asyncio.sleep(60)  # Wait 1 minute on error
+            prediction_data = await get_prediction(
+                PredictionRequest(symbol=DEFAULT_SYMBOL, timeframe=DEFAULT_INTERVAL)
+            )
+            action = prediction_data["action"]
+            price = float(prediction_data["current_price"])
+            confidence = float(prediction_data["confidence"])
+
+            async with trader_lock:
+                if risk_manager is None:
+                    logger.error("Risk manager not initialized; stopping loop")
+                    trading_active = False
+                    break
+
+                # 1) Always give stops a chance to fire first.
+                exits = risk_manager.check_exits({DEFAULT_SYMBOL: price})
+                for ex in exits:
+                    trading_history.append({
+                        **ex,
+                        "action": f"EXIT_{ex['reason'].upper()}",
+                        "timestamp": datetime.now().isoformat(),
+                    })
+                    logger.info(
+                        "🛑 %s hit on %s at $%.2f (pnl=$%.2f)",
+                        ex["reason"], ex["symbol"], ex["exit_price"], ex["pnl"],
+                    )
+
+                if risk_manager.halted:
+                    logger.error("🚨 Max drawdown breached — halting trading loop")
+                    trading_active = False
+                    break
+
+                if confidence < MIN_CONFIDENCE:
+                    logger.info(
+                        "Skipping trade: confidence %.2f < threshold %.2f",
+                        confidence, MIN_CONFIDENCE,
+                    )
+                else:
+                    if action in ("buy_strong", "buy_weak"):
+                        pos = risk_manager.open_position(
+                            DEFAULT_SYMBOL, "long", price,
+                        )
+                        if pos:
+                            trading_history.append({
+                                "timestamp": datetime.now().isoformat(),
+                                "action": "BUY",
+                                "symbol": DEFAULT_SYMBOL,
+                                "price": pos.entry_price,
+                                "size": pos.size,
+                                "stop_loss": pos.stop_loss,
+                                "take_profit": pos.take_profit,
+                                "confidence": confidence,
+                            })
+                            logger.info(
+                                "📈 BUY %.6f @ $%.2f  SL=$%.2f TP=$%.2f",
+                                pos.size, pos.entry_price, pos.stop_loss, pos.take_profit,
+                            )
+
+                    elif action in ("sell_strong", "sell_weak"):
+                        trade = risk_manager.close_position(
+                            DEFAULT_SYMBOL, price, reason="signal"
+                        )
+                        if trade:
+                            trading_history.append({
+                                **trade,
+                                "action": "SELL",
+                                "timestamp": datetime.now().isoformat(),
+                                "confidence": confidence,
+                            })
+                            logger.info(
+                                "📉 SELL @ $%.2f  pnl=$%.2f",
+                                trade["exit_price"], trade["pnl"],
+                            )
+
+            await asyncio.sleep(LOOP_INTERVAL_SECONDS)
+
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Trading loop error — retrying in 60s")
+            await asyncio.sleep(60)
 
 async def training_task():
     """Background training task"""
